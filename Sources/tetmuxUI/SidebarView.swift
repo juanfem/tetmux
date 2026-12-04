@@ -680,12 +680,15 @@ struct SidebarView: View {
             })
 
             rowActions {
+                // A window of the session's own rather than a new tab in it: a new tab already has
+                // ⌘T and the tab strip's `+`, while opening the session elsewhere was only in the
+                // context menu.
                 RowButton(
-                    glyph: .plus,
-                    help: "New tab in \(session.name)",
+                    glyph: .newWindow,
+                    help: "Open \(session.name) in a new window",
                     isVisible: hoveredRow == rowKey || isSelected
                 ) {
-                    model.newWindow(hostId: host.id, sessionId: session.id, revealIn: state)
+                    model.openSessionInNewWindow(host: host, session: session)
                 }
                 // Inline rather than behind an overflow menu: closing a run of sessions is one click
                 // and one confirmation each, not a menu opened per row. It already asks before
@@ -754,12 +757,7 @@ struct SidebarView: View {
                 model.requestRenameSession(in: state, hostId: host.id, sessionId: session.id)
             }
             Button("New Tab") { model.newWindow(hostId: host.id, sessionId: session.id, revealIn: state) }
-            Button("Open in New Window") {
-                model.showSession(
-                    hostId: host.id, sessionId: session.id,
-                    collapseSidebar: true, preferNewWindow: true
-                )
-            }
+            Button("Open in New Window") { model.openSessionInNewWindow(host: host, session: session) }
             Divider()
             // The way out of this application, and it belongs on the row rather than in a settings
             // pane: what a person needs when tetmux is not in front of them is the one line that
@@ -1194,10 +1192,15 @@ private struct RowButton: View {
 /// axis-aligned one, so the `✕` read as heavier at every point size and every weight the two were
 /// tried at. Rotating leaves the ✕ spanning 8pt where the + spans 11 — that is the optical match, not
 /// a mistake to correct.
+///
+/// `newWindow` is the one glyph that is not those rules, because no arrangement of two straight lines
+/// says "somewhere else". It keeps their stroke and their 11pt slot and carries more ink than the ✕
+/// beside it, which is acceptable here and not between `+` and `✕`: the pair had to weigh the same
+/// because they were two answers to one question, and this is a different question.
 private struct RowActionGlyph: View {
     /// `minus` is the plus without its upright: taking something out of a list rather than
     /// destroying it, which is what the ✕ means everywhere else in the tree.
-    enum Kind { case plus, cross, minus }
+    enum Kind { case plus, cross, minus, newWindow }
 
     let kind: Kind
     /// Draws the same glyph at a heavier stroke, for `differentiateWithoutColor` (§7).
@@ -1219,19 +1222,57 @@ private struct RowActionGlyph: View {
 
     var body: some View {
         ZStack {
-            rule.rotationEffect(.degrees(kind == .cross ? 45 : 0))
-            if kind != .minus {
-                rule.rotationEffect(.degrees(kind == .plus ? 90 : -45))
+            if kind == .newWindow {
+                NewWindowGlyph()
+                    .stroke(style: StrokeStyle(lineWidth: weight, lineCap: .round, lineJoin: .round))
+            } else {
+                rule.rotationEffect(.degrees(kind == .cross ? 45 : 0))
+                if kind != .minus {
+                    rule.rotationEffect(.degrees(kind == .plus ? 90 : -45))
+                }
             }
         }
         .frame(width: Self.length, height: Self.length)
     }
 
+    private var weight: CGFloat { isEmphasised ? TreeIcon.stroke * 2 : TreeIcon.stroke }
+
     private var rule: some View {
-        Capsule().frame(
-            width: Self.length,
-            height: isEmphasised ? TreeIcon.stroke * 2 : TreeIcon.stroke
-        )
+        Capsule().frame(width: Self.length, height: weight)
+    }
+}
+
+/// A box with an arrow leaving it through its top-right corner — open somewhere else, which on the
+/// session row means a macOS window of the session's own.
+///
+/// Not the tab bar's `macwindow.badge.plus`, which is the same request there: drawn at 11pt with this
+/// stroke, a window with a title bar and a plus inside it filled in to a blob, and the arrow stays
+/// legible down to 1×. Laid out on an 18-unit grid, scaled so the strokes' outer edges meet the slot.
+private struct NewWindowGlyph: Shape {
+    func path(in rect: CGRect) -> Path {
+        let inset = TreeIcon.stroke / 2
+        let unit = (min(rect.width, rect.height) - TreeIcon.stroke) / 18
+        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + inset + x * unit, y: rect.minY + inset + y * unit)
+        }
+        let radius = 2 * unit
+        var path = Path()
+        // The box, open across its top-right corner where the arrow leaves.
+        path.move(to: point(15, 10))
+        path.addLine(to: point(15, 16))
+        path.addArc(tangent1End: point(15, 18), tangent2End: point(13, 18), radius: radius)
+        path.addLine(to: point(2, 18))
+        path.addArc(tangent1End: point(0, 18), tangent2End: point(0, 16), radius: radius)
+        path.addLine(to: point(0, 5))
+        path.addArc(tangent1End: point(0, 3), tangent2End: point(2, 3), radius: radius)
+        path.addLine(to: point(8, 3))
+        // The arrowhead, and the shaft from inside the box to its point.
+        path.move(to: point(12, 0))
+        path.addLine(to: point(18, 0))
+        path.addLine(to: point(18, 6))
+        path.move(to: point(7, 11))
+        path.addLine(to: point(18, 0))
+        return path
     }
 }
 

@@ -1156,6 +1156,13 @@ with the sidebar collapsed — not the separate `DetachedScene` type it used to.
 view, a reduced feature set, and a button to convert itself into a real window: three things to
 maintain for a result that wanted to be a normal window all along.
 
+**Opening a session in a window of its own is one method, `openSessionInNewWindow`.** The sidebar
+session row's button, that row's Open in New Window, and the menu bar's row for a session no window
+shows are the same request, and the sidebar's copy had drifted from the menu bar's: it opened on the
+session's first tab instead of its active one, and for a session a probe found (F4.4) it went to
+`showSession`, which looks for a session id no client has reported, instead of attaching by name. The
+row's button is this rather than a new tab because ⌘T and the tab strip's `+` already do that.
+
 **The keymap has exactly one event monitor, and it exists because the ordinary route cannot be
 escaped.** Every binding is a SwiftUI `keyboardShortcut` on a menu item, which AppKit resolves in
 `performKeyEquivalent` before any view is offered the event — so no view-level hook could ever let

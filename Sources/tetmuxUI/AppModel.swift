@@ -2045,6 +2045,31 @@ public final class AppModel {
         state.bringToFront()
     }
 
+    /// A macOS window of this session's own: the sidebar session row's button and Open in New Window,
+    /// and the menu bar's row for a session no window is showing. One method because all three are
+    /// one request, and the sidebar's menu item had drifted from the menu bar's version of it.
+    ///
+    /// On the session's active tab, the one tmux would show an attaching client, not its first.
+    ///
+    /// F4.4 — a session a probe found has no windows and no channel behind it, so there is nothing to
+    /// *show* yet: it is attached by name, and the window follows when the topology arrives.
+    /// `showSession` would look for a session id no client has reported.
+    public func openSessionInNewWindow(host: HostState, session: TmuxSession) {
+        if session.windows.isEmpty, !host.connectionState.isActive {
+            attachDiscoveredSession(
+                hostId: host.id, named: session.name, in: nil, preferNewWindow: true
+            )
+            return
+        }
+        showSession(
+            hostId: host.id,
+            sessionId: session.id,
+            windowId: session.activeWindow?.id,
+            collapseSidebar: true,
+            preferNewWindow: true
+        )
+    }
+
     private func firstWindowId(_ hostId: String, _ sessionId: String) -> String? {
         hosts.first { $0.id == hostId }?
             .sessions.first { $0.id == sessionId }?

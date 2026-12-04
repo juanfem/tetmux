@@ -560,6 +560,27 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.requestedWindow?.collapseSidebar, true)
     }
 
+    /// The sidebar session row's button, its Open in New Window, and the menu bar's row are one
+    /// request: a window of the session's own, on the tab tmux has active, even when a window is
+    /// already showing the session. The sidebar's menu item used to land on the first tab instead.
+    func testOpeningASessionInANewWindowLandsOnItsActiveTab() {
+        let model = makeModel()
+        let session = TmuxSession(
+            id: "$2", name: "two", windows: [window("@2"), window("@3")], activeWindowId: "@3"
+        )
+        let host = host(sessions: [session])
+        model.hosts = [host]
+        let windows = openWindows(model, 1)
+        model.select(in: windows[0], host: "local", session: "$2", window: "@2")
+
+        model.openSessionInNewWindow(host: host, session: session)
+
+        XCTAssertEqual(model.requestedWindow?.sessionId, "$2")
+        XCTAssertEqual(model.requestedWindow?.windowId, "@3", "should open on the active tab, not the first")
+        XCTAssertEqual(model.requestedWindow?.collapseSidebar, true)
+        XCTAssertEqual(windows[0].selectedWindowId, "@2", "the window already open was retargeted")
+    }
+
     /// Item 5 — the double-clicked window takes the session when nothing else is showing it, rather
     /// than whichever window happened to be focused last.
     func testAnExplicitFallbackWinsOverTheLastUsedWindow() {

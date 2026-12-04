@@ -1777,23 +1777,7 @@ struct MenuBarContent: View {
     /// whether the session already had a window, which is exactly what the caller's own row says.
     private func openInNewWindow(host: HostState, session: TmuxSession) {
         adoptWindowOpener()
-        // F4.4 — a session a probe found has no windows and no channel behind it, so there is
-        // nothing to *show* yet: it has to be attached first, by name, and the window follows when
-        // the topology arrives. `showSession` would look for a session id no client has reported.
-        if session.windows.isEmpty, !host.connectionState.isActive {
-            model.attachDiscoveredSession(
-                hostId: host.id, named: session.name, in: nil, preferNewWindow: true
-            )
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-        model.showSession(
-            hostId: host.id,
-            sessionId: session.id,
-            windowId: session.activeWindow?.id,
-            collapseSidebar: true,
-            preferNewWindow: true
-        )
+        model.openSessionInNewWindow(host: host, session: session)
         NSApp.activate(ignoringOtherApps: true)
     }
 
