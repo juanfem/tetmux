@@ -124,6 +124,9 @@ enum Wire {
 
         struct Prompt: Encodable, Equatable {
             let text: String
+            /// The lines leading up to `text`, verbatim, when the question means nothing without
+            /// them: a host key's fingerprint, the options of a second-factor menu. Absent otherwise.
+            let context: String?
             /// Typed into a password field, and never echoed back by anyone.
             let secret: Bool
         }
@@ -163,7 +166,9 @@ enum Wire {
                     name: host.config.name,
                     state: Self.state(host.connectionState),
                     note: Self.note(host),
-                    prompt: host.authenticationPrompt.map { Prompt(text: $0.text, secret: $0.answerIsSecret) },
+                    prompt: host.authenticationPrompt.map {
+                        Prompt(text: $0.text, context: $0.context, secret: $0.answerIsSecret)
+                    },
                     failure: host.lastCommandFailure.map {
                         Failure(id: $0.id.uuidString, text: "\($0.action): \($0.message)")
                     },

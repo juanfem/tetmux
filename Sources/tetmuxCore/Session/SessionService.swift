@@ -94,7 +94,15 @@ public actor SessionService {
     /// MOTD. What it rules out is the state that had no bound at all — a login shell blocked on
     /// "press any key", a wedged remote tmux — where the UI sat on "Connecting…" for the life of the
     /// process with no error, no retry, and nothing to distinguish it from a slow link.
-    private static let handshakeTimeout = Duration.seconds(45)
+    public static let defaultHandshakeTimeout = Duration.seconds(45)
+    /// How long a channel may sit on a prompt that is waiting for the user.
+    ///
+    /// The handshake bound is for ssh and tmux; while a prompt is on screen the far end is waiting
+    /// on a *person* — finding a phone for a one-time code, approving a push — and 45 seconds from
+    /// spawn used to tear the channel down under them. Still a bound, because the prompt may be a
+    /// line misread as one, with nothing on the far end that will ever time it out. A real sshd
+    /// usually ends it first: `LoginGraceTime` defaults to two minutes.
+    public static let defaultPromptTimeout = Duration.seconds(300)
     /// How long the pre-handshake stream must be quiet before an unclassified prompt is believed.
     private static let promptSettleDelay = Duration.milliseconds(700)
     /// Answers to prompts per channel, whatever they were classified as.
@@ -108,6 +116,9 @@ public actor SessionService {
     /// only so a test can advance it: waiting ten real seconds to assert a ten-second rule is a test
     /// nobody runs.
     private let now: @Sendable () -> ContinuousClock.Instant
+    /// `defaultHandshakeTimeout` and `defaultPromptTimeout`, injectable for the same reason as `now`.
+    private let handshakeTimeout: Duration
+    private let promptTimeout: Duration
 
     /// Who this service is in the client registry (`TmuxCommand.clientRegistryOption`): the name
     /// its clients are recorded under, and so the only clients F4.17 may call orphans.
@@ -125,13 +136,17 @@ public actor SessionService {
 
     public init(
         instanceId: String = UUID().uuidString,
-        now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
+        handshakeTimeout: Duration = SessionService.defaultHandshakeTimeout,
+        promptTimeout: Duration = SessionService.defaultPromptTimeout
     ) {
         // It is written into a tmux format, where `_` is the registry's own separator and most
         // punctuation means something. A UUID is already all of what survives this.
         let safe = instanceId.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
         self.instanceId = safe.isEmpty ? UUID().uuidString : safe
         self.now = now
+        self.handshakeTimeout = handshakeTimeout
+        self.promptTimeout = promptTimeout
     }
 
     // MARK: - Connection bookkeeping
@@ -749,12 +764,22 @@ public actor SessionService {
                 await self?.channelClosed(hostId: hostId, epoch: epoch, error: error)
             }
         }
-        connection.handshakeWatchdog = Task { [weak self] in
-            try? await Task.sleep(for: Self.handshakeTimeout)
-            guard !Task.isCancelled else { return }
-            await self?.handshakeTimedOut(hostId: hostId, epoch: epoch)
-        }
+        armHandshakeWatchdog(hostId: hostId, connection: connection, after: handshakeTimeout)
         return connection
+    }
+
+    /// Starts — or restarts — the bound on how long this channel may go without speaking tmux.
+    ///
+    /// Restarted rather than left running when a prompt goes up and when it is answered: the clock
+    /// that matters is ssh's, and time the user spent reading a code off a phone is not ssh hanging.
+    private func armHandshakeWatchdog(hostId: String, connection: Connection, after limit: Duration) {
+        connection.handshakeWatchdog?.cancel()
+        let epoch = connection.epoch
+        connection.handshakeWatchdog = Task { [weak self] in
+            try? await Task.sleep(for: limit)
+            guard !Task.isCancelled else { return }
+            await self?.handshakeTimedOut(hostId: hostId, epoch: epoch, after: limit)
+        }
     }
 
     /// Gives up on a channel that spawned but never spoke tmux.
@@ -766,14 +791,14 @@ public actor SessionService {
     /// hangs, or a wedged remote tmux therefore left the host on "Connecting…" for the life of the
     /// process, with no error and nothing to retry. Failing the channel puts it on the ordinary
     /// recovery path, which is the same one a dropped link takes.
-    private func handshakeTimedOut(hostId: String, epoch: UUID) {
+    private func handshakeTimedOut(hostId: String, epoch: UUID, after limit: Duration) {
         guard let connection = channel(of: hostId, epoch: epoch), !connection.handshakeComplete else { return }
         // Whatever ssh printed is the real diagnosis, exactly as it is for a channel that dies —
         // `channelClosed` builds that message from `preHandshakeLog`, so this only has to say why.
-        log("[\(hostId)] no tmux handshake within \(Self.handshakeTimeout); giving up on the channel")
+        log("[\(hostId)] no tmux handshake within \(limit); giving up on the channel")
         channelClosed(
             hostId: hostId, epoch: epoch,
-            error: PtyError.handshakeTimedOut(seconds: Int(Self.handshakeTimeout.components.seconds))
+            error: PtyError.handshakeTimedOut(seconds: Int(limit.components.seconds))
         )
     }
 
@@ -1915,6 +1940,10 @@ public actor SessionService {
         // again is how accounts get locked out, and the retry the user really wants is a fresh
         // connection with a fresh prompt.
         if kind == .password || kind == .keyPassphrase, connection.answeredSecret { return }
+        // Nor a prompt nobody will be allowed to answer: `answerAuthenticationPrompt` refuses past the
+        // ceiling, so a sheet raised here would take what was typed into it and send nothing. Left
+        // alone, the channel ends at the watchdog with ssh's own lines as the reason.
+        guard connection.answersSent < Self.maxPromptAnswers else { return }
         guard let text = SshPromptDetector.promptText(in: connection.preHandshakeLog) else { return }
         guard connection.reportedPromptText != text else { return }
 
@@ -1958,13 +1987,22 @@ public actor SessionService {
     ) {
         connection.reportedPromptText = text
         log("[\(hostId)] ssh has stopped on a \(kind) prompt")
-        // The lines above the question, for the one kind where the question alone means nothing.
-        let context = kind == .hostKey
-            ? SshPromptDetector.promptContext(in: connection.preHandshakeLog)
-            : nil
+        // The lines above the question, for the kinds where the question alone means nothing. A
+        // host key's fingerprint is on a line of its own; so is every option of a menu like Duo's,
+        // whose last line is only "Passcode or option (1-3):". A password prompt names everything
+        // it is asking about, and the lines above it are banner. A menu gets more lines than a
+        // fingerprint does: one device per option, and two phones with three methods each is already
+        // nine lines with the header and the question.
+        let context: String? = switch kind {
+        case .hostKey: SshPromptDetector.promptContext(in: connection.preHandshakeLog)
+        case .question: SshPromptDetector.promptContext(in: connection.preHandshakeLog, lines: 10)
+        case .password, .keyPassphrase: nil
+        }
         withHost(hostId) { host in
             host.authenticationPrompt = AuthenticationPrompt(kind: kind, text: text, context: context)
         }
+        // ssh is now waiting on the user, not hanging. See `defaultPromptTimeout`.
+        armHandshakeWatchdog(hostId: hostId, connection: connection, after: promptTimeout)
         // Broadcast here rather than leaving it to `ingest`: a prompt produces no protocol events at
         // all, and `ingest` returns before its diff when the codec yielded nothing. This fires once
         // per prompt, so it cannot become the per-`%output` broadcast storm that tears down views.
@@ -1999,8 +2037,15 @@ public actor SessionService {
             return
         }
         connection.answersSent += 1
+        // The prompt that was on screen is answered, so the same words arriving again are a new
+        // question: a one-time code typed wrong is asked again in exactly the same text, and
+        // remembering the old one swallowed that second ask until the watchdog killed the channel.
+        // A re-asked *password* is still refused, by `answeredSecret`, before this is consulted.
+        connection.reportedPromptText = nil
         withHost(hostId) { $0.authenticationPrompt = nil }
         broadcastState()
+        // Back on ssh's clock: whatever comes next is ssh's to produce, not the user's.
+        armHandshakeWatchdog(hostId: hostId, connection: connection, after: handshakeTimeout)
 
         // ssh reads a line from the tty. It disables echo itself, so nothing comes back.
         guard var bytes = secret.data(using: .utf8) else { return }

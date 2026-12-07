@@ -303,7 +303,8 @@ holding real scrollback, so the user needs to be told they are a snapshot and gi
 10 s `display-message -p ''` round trip is what the status bar's RTT dot reports (F4.29).
 
 **Everything that can hang has a bound, because the failure of an unbounded wait is "Connecting…"
-forever.** A 45 s handshake watchdog covers a blocking MOTD or a hung `ProxyCommand`; without it, a
+forever.** A 45 s handshake watchdog covers a blocking MOTD or a hung `ProxyCommand` (five minutes
+while a prompt waits on the user — see the ssh prompt entries below); without it, a
 version probe that never answered also left `connection.version` nil, and `applyWindowSizePolicy`
 returned at its first guard, so every resize was silently dropped for the life of the channel. The
 pre-handshake outbox caps at 256 commands and drops the *oldest* — the newest is what the user just
@@ -360,15 +361,37 @@ Cancel as the default button and no "always trust". That is not §2.3's forbidde
 forbids the *application* accepting a key, and this puts ssh's question in front of the person who
 has to answer it. A key that *changed* cannot arrive here at all: ssh refuses that outright instead
 of asking. Everything else — a one-time code, a PAM challenge, something a `ProxyCommand` wants —
-is a **question**: shown verbatim, answered, never stored, never filled from the Keychain.
+is a **question**: shown verbatim, answered, never stored, never filled from the Keychain. A
+question carries the lines above it as well (up to ten), on the Mac and on the relay's page alike:
+a second-factor menu like Duo's puts every option on a line of its own and ends in "Passcode or
+option (1-3):", which alone nobody can answer.
 
 Two details are load-bearing. The host-key line ends in **`? `, not a colon** — which is exactly
 why the old colon rule returned nil and the channel then sat until the handshake watchdog killed
 it. And an unclassified question is believed only after the stream has been quiet for 700 ms,
 because a read can land mid-line and make an ordinary banner look like ssh waiting on a prompt. One
 *secret* per channel still holds — a rejected password resubmitted is how accounts get locked out —
-but a host-key answer is not a secret, so "yes" followed by a password now works; a hard ceiling of
-three answers bounds the case where a question was classified wrongly.
+but a host-key answer is not a secret, so "yes" followed by a password works, and neither is a
+question, so a password followed by a one-time code does. A hard ceiling of three answers bounds the
+case where a question was classified wrongly, and nothing past it is raised: a sheet the service
+would refuse to answer takes what was typed and sends nothing.
+
+**A prompt answered is a prompt forgotten, so the same words can ask again.** The prompt text
+already raised is remembered so that later reads of the same bytes do not raise it twice — and it
+used to be remembered for the life of the channel, so a one-time code typed wrong, which sshd asks
+for again in exactly the same words, was taken for the first ask still on screen and swallowed: the
+channel sat until the watchdog. Answering clears it. A re-asked *password* is still refused, by the
+one-secret rule, before the text is consulted — so on a stack that re-asks the password along with
+the code, a mistyped code still ends at the watchdog, with ssh's lines as the reason.
+
+**The handshake clock is ssh's, and stops while a person is being asked.** The 45 s watchdog used
+to run from spawn straight through any prompt, so finding a phone for a code, or waiting on a push,
+tore the channel down under the person typing. Publishing a prompt re-arms the watchdog with a
+five-minute bound instead, and answering re-arms the 45 s one: whatever comes next is ssh's to
+produce. Still bounded rather than paused, because the "prompt" may be a line misread as one, with
+nothing on the far end that will ever time it out; a real sshd usually ends it first, at
+`LoginGraceTime`. Both durations are `SessionService.init` parameters only so a test need not wait
+them out.
 
 **Keychain access lives in `tetmuxUI`, not `tetmuxCore`.** `Security.framework` is as macOS-only as
 AppKit (§2.4). `SessionService` never reads a credential — it publishes the prompt and is handed an

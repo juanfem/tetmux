@@ -4272,7 +4272,9 @@ final class SessionIntegrationTests: XCTestCase {
         return url
     }
 
-    private func writeFakePasswordSshScript(accepting secret: String) throws -> URL {
+    /// `hangsAfterAnswer` stands in for a far end that takes the password and then never speaks
+    /// tmux — a wedged login, a hung `ProxyCommand` — which only the handshake watchdog can end.
+    private func writeFakePasswordSshScript(accepting secret: String, hangsAfterAnswer: Bool = false) throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("tetmux-fake-ssh-\(UUID().uuidString.prefix(8)).sh")
         let script = """
@@ -4285,10 +4287,198 @@ final class SessionIntegrationTests: XCTestCase {
           echo 'Permission denied, please try again.' >&2
           exit 5
         fi
+        \(hangsAfterAnswer ? "exec sleep 60" : "exec /bin/sh -c \"$1\"")
+        """
+        try script.write(to: url, atomically: true, encoding: .utf8)
+        return url
+    }
+
+    /// A second factor as `pam_duo` asks for one: a menu, then a question whose own line says only
+    /// "(1-2)", asked again in exactly the same words while the code is wrong. Echo is off for the
+    /// answer, as ssh turns it off, so no code ends up in the transcript the way it would not from a
+    /// real server; the newline afterwards is the one ssh prints itself.
+    private func writeFakeSecondFactorSshScript(accepting code: String, misses: Int) throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tetmux-fake-2fa-\(UUID().uuidString.prefix(8)).sh")
+        let script = """
+        #!/bin/sh
+        \(matrixPathExport)printf "Duo two-factor login for tester\\r\\n\\r\\n"
+        printf "Enter a passcode or select one of the following options:\\r\\n\\r\\n"
+        printf " 1. Duo Push to XXX-XXX-1234\\r\\n 2. Phone call to XXX-XXX-1234\\r\\n\\r\\n"
+        tries=0
+        while :; do
+          printf "Passcode or option (1-2): "
+          stty -echo 2>/dev/null; read -r answer; stty echo 2>/dev/null
+          printf "\\r\\n"
+          [ "$answer" = "\(code)" ] && break
+          tries=$((tries + 1))
+          if [ "$tries" -gt \(misses) ]; then
+            echo 'Permission denied (keyboard-interactive).' >&2
+            exit 255
+          fi
+          printf "Invalid passcode, please try again.\\r\\n"
+        done
         exec /bin/sh -c "$1"
         """
         try script.write(to: url, atomically: true, encoding: .utf8)
         return url
+    }
+
+    /// Waits for a prompt that is not `previous` — a new question, even one in the same words.
+    ///
+    /// Fails rather than skipping on a timeout, unlike `waitForHost`: a prompt needs only `/bin/sh`
+    /// to appear, so not seeing one is the regression itself and never a missing tmux.
+    private func waitForPrompt(
+        _ service: SessionService, id: String, other previous: UUID? = nil,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async throws -> AuthenticationPrompt {
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline {
+            if let prompt = await service.getHost(id)?.authenticationPrompt, prompt.id != previous {
+                return prompt
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let last = await service.getHost(id)
+        XCTFail("no new prompt on \(id); last state: \(String(describing: last))", file: file, line: line)
+        throw CancellationError()
+    }
+
+    /// A one-time code typed wrong is asked for again, and the menu comes with the question.
+    ///
+    /// The re-ask is in exactly the words of the first, and the text the service had already raised
+    /// was remembered for the life of the channel, so the second ask was taken for the first one
+    /// still on screen and swallowed: the channel sat on a question nobody could see until the
+    /// watchdog ended it. And the menu's options are on the lines above a question that says only
+    /// "(1-2)", which used to be all the sheet showed.
+    func testAMistypedSecondFactorIsAskedAgainWithItsMenu() async throws {
+        let script = try writeFakeSecondFactorSshScript(accepting: "424242", misses: 2)
+        defer { try? FileManager.default.removeItem(at: script) }
+
+        let service = SessionService()
+        await service.addHost(HostConfig(
+            id: "otp", name: "fake-host", isLocal: false, customCommand: "/bin/sh \(script.path)"
+        ))
+        try await service.connectHost(hostId: "otp", targetSession: sessionName)
+
+        let first = try await waitForPrompt(service, id: "otp")
+        XCTAssertEqual(first.kind, .question)
+        XCTAssertTrue(first.answerIsSecret, "a one-time code is typed into a hidden field")
+        XCTAssertEqual(first.text, "Passcode or option (1-2):")
+        let context = try XCTUnwrap(first.context, "the options are what make the question answerable")
+        XCTAssertTrue(context.contains("1. Duo Push to XXX-XXX-1234"), context)
+        XCTAssertTrue(context.contains("2. Phone call to XXX-XXX-1234"), context)
+        XCTAssertTrue(context.hasSuffix("Passcode or option (1-2):"), context)
+
+        await service.answerAuthenticationPrompt(hostId: "otp", secret: "000000")
+
+        let again = try await waitForPrompt(service, id: "otp", other: first.id)
+        XCTAssertEqual(again.text, first.text, "the re-ask is in the same words — which is the point")
+        XCTAssertEqual(
+            again.context?.contains("Invalid passcode, please try again."), true,
+            "got: \(String(describing: again.context))"
+        )
+
+        await service.answerAuthenticationPrompt(hostId: "otp", secret: "424242")
+
+        let connected = try await waitForHost(service, id: "otp", timeout: 15) { host in
+            host.connectionState == .connected && host.activeSession?.activeWindow?.layoutTree != nil
+        }
+        XCTAssertNil(connected.authenticationPrompt)
+        XCTAssertEqual(connected.activeSession?.name, sessionName)
+
+        await service.disconnectHost(hostId: "otp")
+    }
+
+    /// The re-ask above stops at the answer ceiling: a question the service would refuse to answer
+    /// is not put on screen, where it would take what was typed and send nothing.
+    func testNoQuestionIsRaisedPastTheAnswerCeiling() async throws {
+        let script = try writeFakeSecondFactorSshScript(accepting: "424242", misses: 10)
+        defer { try? FileManager.default.removeItem(at: script) }
+
+        let service = SessionService()
+        await service.addHost(HostConfig(
+            id: "capped", name: "fake-host", isLocal: false, customCommand: "/bin/sh \(script.path)"
+        ))
+        try await service.connectHost(hostId: "capped", targetSession: sessionName)
+
+        var previous: UUID?
+        for _ in 0..<3 {
+            let prompt = try await waitForPrompt(service, id: "capped", other: previous)
+            previous = prompt.id
+            await service.answerAuthenticationPrompt(hostId: "capped", secret: "000000")
+        }
+
+        // The fourth ask is on the pty by now; give it well past the 700 ms a question must settle.
+        try await Task.sleep(for: .seconds(2))
+        let after = await service.getHost("capped")
+        XCTAssertNil(after?.authenticationPrompt, "a fourth question was raised past the ceiling of three")
+
+        await service.disconnectHost(hostId: "capped")
+    }
+
+    /// The handshake bound is ssh's clock, and time spent at a prompt is not ssh hanging.
+    ///
+    /// It used to run from spawn straight through the prompt, so 45 seconds spent finding a phone
+    /// for a one-time code tore the channel down under the person typing it. Here the bound is one
+    /// second and the prompt sits for three; then, once answered, the bound is ssh's again — a far end
+    /// that takes the answer and never speaks tmux is given up on within it, not within the prompt's.
+    func testAPromptOnScreenStopsTheHandshakeClock() async throws {
+        let script = try writeFakePasswordSshScript(accepting: "s3cret", hangsAfterAnswer: true)
+        defer { try? FileManager.default.removeItem(at: script) }
+
+        let service = SessionService(handshakeTimeout: .seconds(1), promptTimeout: .seconds(60))
+        let sink = LogSink()
+        await service.setDiagnosticLogger { message in
+            Task { await sink.append(message) }
+        }
+        await service.addHost(HostConfig(
+            id: "slow", name: "fake-host", isLocal: false,
+            customCommand: "/bin/sh \(script.path)",
+            usesPassword: true
+        ))
+        try await service.connectHost(hostId: "slow", targetSession: sessionName)
+
+        let prompt = try await waitForPrompt(service, id: "slow")
+        try await Task.sleep(for: .seconds(3))
+        let waiting = await service.getHost("slow")
+        XCTAssertEqual(waiting?.authenticationPrompt?.id, prompt.id, "the prompt was taken down while on screen")
+        let timedOutEarly = await sink.contains("no tmux handshake")
+        XCTAssertFalse(timedOutEarly, "the handshake bound ran on while the user was being asked")
+
+        await service.answerAuthenticationPrompt(hostId: "slow", secret: "s3cret")
+
+        let gaveUp = try await waitFor(seconds: 10) { await sink.contains("no tmux handshake") }
+        let log = await sink.text
+        XCTAssertTrue(gaveUp, "a far end that never spoke tmux after the answer was not given up on:\n\(log)")
+
+        await service.disconnectHost(hostId: "slow")
+    }
+
+    /// …and a prompt nobody answers is still bounded, because it may be a line misread as one with
+    /// nothing on the far end that will ever time it out.
+    func testAPromptNobodyAnswersIsStillBounded() async throws {
+        let script = try writeFakePasswordSshScript(accepting: "s3cret")
+        defer { try? FileManager.default.removeItem(at: script) }
+
+        let service = SessionService(handshakeTimeout: .seconds(60), promptTimeout: .seconds(1))
+        let sink = LogSink()
+        await service.setDiagnosticLogger { message in
+            Task { await sink.append(message) }
+        }
+        await service.addHost(HostConfig(
+            id: "ignored", name: "fake-host", isLocal: false,
+            customCommand: "/bin/sh \(script.path)",
+            usesPassword: true
+        ))
+        try await service.connectHost(hostId: "ignored", targetSession: sessionName)
+        _ = try await waitForPrompt(service, id: "ignored")
+
+        let gaveUp = try await waitFor(seconds: 10) { await sink.contains("no tmux handshake") }
+        let log = await sink.text
+        XCTAssertTrue(gaveUp, "an unanswered prompt held the channel past its bound:\n\(log)")
+
+        await service.disconnectHost(hostId: "ignored")
     }
 
     func testAPasswordPromptIsPublishedAndAnsweringItStartsTheProtocol() async throws {

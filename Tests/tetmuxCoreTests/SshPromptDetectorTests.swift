@@ -126,6 +126,31 @@ final class SshPromptDetectorTests: XCTestCase {
         }
     }
 
+    /// A second-factor menu's options are on the lines above its question, which says only "(1-3)".
+    ///
+    /// The shape `pam_duo` documents rather than a capture — no Duo-protected host was at hand — but
+    /// the part that matters does not depend on the wording: the question is the last line, and
+    /// what the numbers mean is above it. Shown the question alone, nobody can answer it.
+    func testASecondFactorMenuKeepsItsOptionsInTheContext() throws {
+        let menu = bytes(
+            "Duo two-factor login for me\r\n\r\n"
+                + "Enter a passcode or select one of the following options:\r\n\r\n"
+                + " 1. Duo Push to XXX-XXX-1234\r\n"
+                + " 2. Phone call to XXX-XXX-1234\r\n"
+                + " 3. SMS passcodes to XXX-XXX-1234\r\n\r\n"
+                + "Passcode or option (1-3): "
+        )
+        XCTAssertEqual(SshPromptDetector.pendingPrompt(in: menu), .question)
+        XCTAssertEqual(SshPromptDetector.promptText(in: menu), "Passcode or option (1-3):")
+
+        let context = try XCTUnwrap(SshPromptDetector.promptContext(in: menu, lines: 10))
+        for option in ["1. Duo Push", "2. Phone call", "3. SMS passcodes"] {
+            XCTAssertTrue(context.contains(option), "\(option) missing from:\n\(context)")
+        }
+        XCTAssertTrue(context.hasPrefix("Duo two-factor login for me"), context)
+        XCTAssertTrue(context.hasSuffix("Passcode or option (1-3):"), context)
+    }
+
     // MARK: - Robustness
 
     func testEmptyAndProtocolTrafficAreNotPrompts() {

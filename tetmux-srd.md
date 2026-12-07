@@ -616,23 +616,29 @@ tmux's prefix.
   challenges, anything a `ProxyCommand` wants). The last two exist because "not classified" must
   not mean "hangs until the watchdog": a host-key prompt ends in `? ` rather than a colon, and an
   unclassified question is believed only after the stream has been quiet, because a read can land
-  mid-line. Prompts are published as host state, not folded into the connection-state enum.
+  mid-line. A question is shown with the lines above it, since a second-factor menu's options are
+  on lines of their own. Prompts are published as host state, not folded into the connection-state
+  enum. An answered prompt's text is forgotten, so a question asked again in the same words — a
+  one-time code typed wrong — is raised again.
 - **F4.33** **A secret never enters the command path.** The answer is written to the transport
   directly: it is not a tmux command, an entry in the pending FIFO would misalign every `%begin`
   for the life of the channel, and the pre-handshake outbox would deliver it far too late. One
   *secret* per channel — a rejected password resubmitted is how accounts get locked out — while
-  non-secret answers (a host-key "yes") do not consume that budget; a hard ceiling of three
-  answers bounds misclassification. The secret is never logged and never enters the pre-handshake
-  transcript, which is shown verbatim on failure.
+  non-secret answers (a host-key "yes") and questions (a one-time code) do not consume that
+  budget; a hard ceiling of three answers bounds misclassification, and no prompt is raised past
+  it. The secret is never logged and never enters the pre-handshake transcript, which is shown
+  verbatim on failure.
 - **F4.34** A **host key** prompt is a decision, not a text field: ssh's own lines verbatim,
   fingerprint included, Cancel as the default button, **no "always trust"**. This is not §2.3's
   forbidden auto-accept — it puts ssh's question in front of the person who must answer it. A
   *changed* key never arrives here: ssh refuses it outright rather than asking. Questions are
   shown verbatim, answered, never stored, never filled from the Keychain.
 - **F4.35** Everything that can hang has a bound: a handshake watchdog (~45 s) covers a blocking
-  MOTD or hung `ProxyCommand`; the pre-handshake outbox is capped, dropping oldest; awaited
-  commands time out, and every path that could strand a waiter resumes it. The failure of an
-  unbounded wait is "Connecting…" forever, which is the worst diagnostic there is.
+  MOTD or hung `ProxyCommand`, re-armed at a longer bound (~5 min) while a prompt waits on the user
+  and at the handshake bound again once it is answered; the pre-handshake outbox is capped,
+  dropping oldest; awaited commands time out, and every path that could strand a waiter resumes
+  it. The failure of an unbounded wait is "Connecting…" forever, which is the worst diagnostic
+  there is.
 
 ### 4.9 Reaching a session without tetmux
 
