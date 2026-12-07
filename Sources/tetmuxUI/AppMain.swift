@@ -1,4 +1,5 @@
 import AppKit
+import SwiftTerm
 import SwiftUI
 import tetmuxCore
 
@@ -69,11 +70,6 @@ public struct TetmuxApp: App {
             }
             .disabled(model.activeHostIsPassthrough)
         }
-        // Replacing `.pasteboard` rather than `.textEditing`: AppKit's own Paste lives in the
-        // pasteboard group and comes first in menu order, so leaving it there put two ⌘V items in the
-        // Edit menu and let the standard one win. SwiftTerm validates `paste(_:)` as always enabled,
-        // so that route fed the clipboard through per-keystroke `send-keys` and bypassed the buffer
-        // chunking whose own comment says a megabyte of `send-keys` will wedge the channel.
         // AppKit's File ▸ Close owns ⌘W, which the tab needs. Replacing `.saveItem` — the group
         // it belongs to — is the only way to take it out; mutating the `NSMenuItem` does not hold,
         // because SwiftUI rebuilds the File menu and restores it. Our replacement does the same job
@@ -85,9 +81,25 @@ public struct TetmuxApp: App {
             }
             .keyboardShortcut("w", modifiers: [.command, .shift])
         }
+        // Replacing `.pasteboard` rather than `.textEditing`: AppKit's own Paste lives in the
+        // pasteboard group and comes first in menu order, so leaving it there put two ⌘V items in the
+        // Edit menu and let the standard one win. SwiftTerm validates `paste(_:)` as always enabled,
+        // so that route fed the clipboard through per-keystroke `send-keys` and bypassed the buffer
+        // chunking whose own comment says a megabyte of `send-keys` will wedge the channel.
+        //
+        // Replacing the group takes Cut, Copy and Select All with it, so they are put back here —
+        // without them ⌘C, ⌘X and ⌘A did nothing in any text field, and ⌘C in a pane reached
+        // SwiftTerm's `keyDown`, which drops the selection it was meant to copy. See `EditMenu` for
+        // where each of the four sends what it is given.
         CommandGroup(replacing: .pasteboard) {
-            Button(ApplicationShortcut.paste.title) { model.pasteIntoFocusedPane() }
+            Button("Cut") { EditMenu.cut(model) }
+                .keyboardShortcut("x")
+            Button("Copy") { EditMenu.copy(model) }
+                .keyboardShortcut("c")
+            Button(ApplicationShortcut.paste.title) { EditMenu.paste(model) }
                 .keyboardShortcut(.paste, in: keymap)
+            Button("Select All") { EditMenu.selectAll(model) }
+                .keyboardShortcut("a")
             Divider()
             // F4.21. The chord itself is taken by `KeyEventMonitor` before this item ever sees it —
             // it has to be, since the whole point is to run ahead of menu key equivalents — so this
@@ -253,6 +265,98 @@ private struct NewAppWindowButton: View {
             model.openAppWindow = { openWindow(id: RootScene.mainWindowId) }
             model.openNewAppWindowFromMenu()
         }
+    }
+}
+
+/// Cut, Copy, Paste and Select All, sent to whatever has the keyboard.
+///
+/// The Edit menu's own items are replaced (see `menuCommands`), and a replacement that only knew
+/// about panes is the bug this exists for: ⌘V in the host editor's ssh options field pasted into
+/// the terminal *behind the sheet*. A text field with the keyboard — any sheet's, the launcher's,
+/// the find bar's, Settings' — gets AppKit's own action, exactly as the standard menu would have
+/// sent it. A pane gets tetmux's routes.
+@MainActor
+enum EditMenu {
+    /// Where an Edit command goes, decided from what has the keyboard and nothing else.
+    enum Route: Equatable {
+        /// A text field is being typed in; it gets AppKit's own action.
+        case textEditor(NSText)
+        /// No text field has the keyboard, and the window it is in is one showing panes.
+        case pane
+        /// A sheet or another window is in front with no text field focused.
+        case nowhere
+    }
+
+    /// `paneWindow` is the macOS window whose panes a pane route would reach. A text field wins
+    /// wherever it is; otherwise anything other than that window in front — a sheet over it, which is
+    /// a window of its own, or Settings — reaches nothing: the pane behind a sheet is not where
+    /// anybody is typing. Without a `paneWindow` to compare against, the pane, as before this existed.
+    static func route(firstResponder: NSResponder?, keyWindow: NSWindow?, paneWindow: NSWindow?) -> Route {
+        // The field editor of a `TextField` or `SecureField` while it is being typed in, or the view
+        // behind a `TextEditor`. A pane is never one: `TerminalView` is a plain `NSView`.
+        if let editor = firstResponder as? NSText { return .textEditor(editor) }
+        if let keyWindow, let paneWindow, keyWindow !== paneWindow { return .nowhere }
+        return .pane
+    }
+
+    static func cut(_ model: AppModel) {
+        if case .textEditor(let editor) = current(model) { send(#selector(NSText.cut(_:)), to: editor) }
+    }
+
+    static func copy(_ model: AppModel) {
+        switch current(model) {
+        case .textEditor(let editor): send(#selector(NSText.copy(_:)), to: editor)
+        case .pane: copySelection(of: NSApp.keyWindow?.firstResponder as? TerminalView)
+        case .nowhere: break
+        }
+    }
+
+    /// A pane's goes through `pasteIntoFocusedPane`, never SwiftTerm's keystroke-per-character
+    /// `paste(_:)`.
+    static func paste(_ model: AppModel) {
+        switch current(model) {
+        case .textEditor(let editor): send(#selector(NSText.paste(_:)), to: editor)
+        case .pane: model.pasteIntoFocusedPane()
+        case .nowhere: break
+        }
+    }
+
+    /// A pane's is SwiftTerm's: the emulator's whole buffer, ready for ⌘C, as in Terminal.app.
+    static func selectAll(_ model: AppModel) {
+        switch current(model) {
+        case .textEditor(let editor): send(#selector(NSText.selectAll(_:)), to: editor)
+        case .pane: (NSApp.keyWindow?.firstResponder as? TerminalView)?.selectAll(nil)
+        case .nowhere: break
+        }
+    }
+
+    /// Copies what a pane has selected, and nothing when it has nothing. SwiftTerm's own `copy(_:)`
+    /// does not check: with no selection it empties the pasteboard, a silent loss of whatever was
+    /// there.
+    static func copySelection(of terminal: TerminalView?) {
+        guard let terminal, let selection = terminal.getSelection(), !selection.isEmpty else { return }
+        terminal.copy(terminal)
+    }
+
+    private static func current(_ model: AppModel) -> Route {
+        route(
+            firstResponder: NSApp.keyWindow?.firstResponder,
+            keyWindow: NSApp.keyWindow,
+            paneWindow: model.activeWindowState?.nsWindow
+        )
+    }
+
+    /// Sends an action only if the editor would enable it, which is how a secure field refuses to
+    /// hand its contents to Copy and Cut. Asked the way an `NSMenu` asks: `validateMenuItem` where
+    /// the target has one, `validateUserInterfaceItem` otherwise.
+    private static func send(_ action: Selector, to editor: NSText) {
+        let item = NSMenuItem(title: "", action: action, keyEquivalent: "")
+        if let validating = editor as? NSMenuItemValidation {
+            guard validating.validateMenuItem(item) else { return }
+        } else if let validating = editor as? NSUserInterfaceValidations {
+            guard validating.validateUserInterfaceItem(item) else { return }
+        }
+        NSApp.sendAction(action, to: editor, from: item)
     }
 }
 

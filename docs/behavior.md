@@ -798,6 +798,29 @@ typed.
 the Paste command replaces the `.pasteboard` menu group and *not* `.textEditing` — replacing the
 latter wholesale is what unplugged Find in the first place, since AppKit puts Find in that group.
 
+**The Edit menu's Cut, Copy, Paste and Select All go to whatever has the keyboard.** Replacing the
+`.pasteboard` group (for Paste, above) takes the other three with it, and a replacement that only
+knew about panes made two bugs at once: ⌘V in the host editor's ssh options field pasted into the
+terminal *behind the sheet*, and ⌘C, ⌘X and ⌘A did nothing in any text field at all — while ⌘C in a
+pane, claimed by no menu item, went on to SwiftTerm's `keyDown`, which drops the selection it was
+meant to copy. `EditMenu` (in `AppMain.swift`) puts all four back, and two things are load-bearing:
+
+- **A text field is recognised by its field editor**: the key window's first responder is an
+  `NSText`, for every `TextField`, `SecureField` and `TextEditor` — a sheet's, the launcher's, the
+  find bar's, Settings'. It gets AppKit's own action, validated first the way an `NSMenu` would,
+  which is what keeps a secure field's Copy and Cut refused. A pane is never one: `TerminalView` is
+  a plain `NSView`.
+- **A pane gets tetmux's routes, never SwiftTerm's.** Paste goes through `pasteIntoFocusedPane` as
+  it always has, and not at all when a sheet or another window is key with no text field focused —
+  the pane behind a sheet is not where anybody is typing. Copy is SwiftTerm's `copy(_:)` but only
+  over a non-empty selection: unchecked, it empties the pasteboard, which is a silent loss.
+
+`EditMenu.route` is the decision, as a function of first responder and windows, and
+`EditMenuTests` holds it to the reported case with real AppKit objects — a sheet is a window of its
+own, and a field being typed in is its window's field editor. That the three items were missing at
+all was read off the menu SwiftUI builds: a throwaway app with the same two groups replaced lists no
+Cut, Copy or Select All.
+
 ## Panes
 
 **The pane's mouse behaviour is an `NSView` subclass, and its Paste is never SwiftTerm's.**
