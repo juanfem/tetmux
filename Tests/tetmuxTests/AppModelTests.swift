@@ -2393,6 +2393,53 @@ final class AppModelTests: XCTestCase {
         )
     }
 
+    /// Windows already on screen when the file is read take its entries before any window opens.
+    ///
+    /// After a reboot AppKit restored every window of the last session before `bootstrap` read the
+    /// file. Only the first was given an entry and a new window was opened for each of the others,
+    /// so the workspace came back nearly twice its size — and was saved that way for the next reboot.
+    func testWindowsAlreadyOpenTakeTheWorkspaceBeforeAnyOpens() {
+        let model = makeModel()
+        let open = (0..<3).map { _ in WindowState() }
+        for state in open { model.registerWindow(state) }
+        XCTAssertFalse(model.claimWindowRequest(), "nothing to open before the file is read")
+
+        let entries = (1...5).map { WorkspaceWindow(hostId: "local", sessionId: "$\($0)", sessionName: "s\($0)") }
+        model.adoptWorkspace(Workspace(windows: entries))
+
+        XCTAssertEqual(open.map(\.pendingRestore), Array(entries.prefix(3)), "in registration order")
+        XCTAssertTrue(model.claimWindowRequest(), "one window asked for, which asks for the next")
+        XCTAssertEqual(model.consumeRestore(), entries[3])
+        XCTAssertEqual(model.consumeRestore(), entries[4])
+        XCTAssertNil(model.consumeRestore())
+    }
+
+    /// More windows up than the file has entries: the extras keep the reconciler's default, and
+    /// nothing more is opened.
+    func testAWorkspaceSmallerThanTheWindowsOnScreenOpensNothing() {
+        let model = makeModel()
+        let open = (0..<3).map { _ in WindowState() }
+        for state in open { model.registerWindow(state) }
+
+        let entries = (1...2).map { WorkspaceWindow(hostId: "local", sessionId: "$\($0)", sessionName: "s\($0)") }
+        model.adoptWorkspace(Workspace(windows: entries))
+
+        XCTAssertEqual(open.map(\.pendingRestore), entries + [nil])
+        XCTAssertFalse(model.claimWindowRequest())
+        XCTAssertNil(model.consumeRestore())
+    }
+
+    /// Read before any window has registered: the whole file waits for the first window's
+    /// `onAppear`, and no request is left behind that nobody is observing yet.
+    func testAWorkspaceReadBeforeAnyWindowWaitsForTheFirst() {
+        let model = makeModel()
+        let entries = (1...2).map { WorkspaceWindow(hostId: "local", sessionId: "$\($0)", sessionName: "s\($0)") }
+        model.adoptWorkspace(Workspace(windows: entries))
+
+        XCTAssertFalse(model.claimWindowRequest(), "a request with no window to observe it stalls the chain")
+        XCTAssertEqual(model.consumeRestore(), entries[0], "the queue is the first window's to start")
+    }
+
     // MARK: - Activity notifications (F4.31)
 
     // The quiet → active edge is `ActivityPolicy.newlyActive`, tested in `tetmuxPolicyTests`.

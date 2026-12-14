@@ -575,6 +575,15 @@ struct RootView: View {
             state.nsWindow = $0
             // `sessionTitleItem` draws the title instead, so it can be double-clicked.
             $0.titleVisibility = .hidden
+            // `workspace.json` restores the windows; AppKit must not as well. A restart with "Reopen
+            // windows when logging back in" — and every restart for a macOS update — relaunches the
+            // app through loginwindow, and AppKit recreated every window of the last session before
+            // `bootstrap` had read the file, while the workspace opened its own beside them. The
+            // system's copy knows only frames, so it is the one to go: the relaunch still happens,
+            // onto one window that the workspace fills and extends. Per window, because the scene's
+            // `.restorationBehavior(.disabled)` is macOS 15 and `SceneBuilder` takes no
+            // `#available`; `AppModel.adoptWorkspace` is the other half, for state saved before this.
+            $0.isRestorable = false
         })
         .onAppear {
             // Handed over rather than claimed: the model has to be able to open a window when there

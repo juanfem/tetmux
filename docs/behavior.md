@@ -1392,6 +1392,25 @@ in each window's `onChange`, because `syncDisplayedSessions` reads the selection
 and a SwiftUI `onChange` is not guaranteed to have run by then: a restored session otherwise got no
 tmux client until something unrelated changed the topology — panes on screen and frozen.
 
+**…and it is the only restoration: AppKit's is off, and the file fills the windows already up
+before it opens any.** A restart with "Reopen windows when logging back in" ticked — and every
+restart for a macOS update — relaunches the app through loginwindow, and AppKit then recreated
+every window of the last session before `bootstrap` had read `workspace.json`. Only the first of
+them took an entry, the chain opened a window for each of the rest, and the workspace came back
+nearly doubled; it was then saved that way, so each reboot grew it again (8 windows restored at
+one reboot, 16 at the next). Three parts hold it, and each one alone would leave a way back in.
+`RootView` sets `isRestorable = false` on its `NSWindow`, so AppKit saves nothing to recreate —
+per window, because the scene's `.restorationBehavior(.disabled)` is macOS 15 and `SceneBuilder`
+takes no `#available`. `AppModel.adoptWorkspace` hands entries to every window already registered
+before asking for new ones, so any route to two windows at launch, including state AppKit saved
+before the flag, converges on the file's count. And `bootstrap`, which every window's `.task`
+calls, marks itself started before its first `await`: the guard used to be `stateTask`, assigned
+three suspensions later, so windows appearing together each ran all of it — each reloading the file
+into a queue the windows had already drained, and each adding another state stream, network
+monitor and local connect. `testWindowsAlreadyOpenTakeTheWorkspaceBeforeAnyOpens` and
+`testWindowsStartingTogetherBootstrapOnce` cover the last two; the first is only seen across a
+reboot.
+
 **The launcher's list is ranked by use, and the key is what makes that safe.** F4.25's recency is
 an *order* in `workspace.json` — most recent first, capped at 50 — rather than timestamps: ranking
 needs to know which came first and nothing else, and a wall clock in a file that outlives sleep and

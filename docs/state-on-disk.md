@@ -21,7 +21,9 @@ Split out of `CLAUDE.md`. What is persisted where, and what each file's failure 
   debounced, on window close, and synchronously from `applicationShouldTerminate`, which is the usual
   way this app is closed. An empty window list is never written: the app outlives its last window, so
   closing them all and quitting from the menu bar would otherwise erase a workspace nobody meant to
-  discard. The file used to be the bare array of windows and is still read in that shape.
+  discard. The file used to be the bare array of windows and is still read in that shape. It is
+  the only record of the windows: they are not `isRestorable`, so AppKit's saved application state
+  has nothing of them to bring back after a reboot (`docs/behavior.md`, the workspace entry).
 - `~/Library/Application Support/tetmux/settings.json` — the keymap, as the difference from the
   defaults. A `null` is a shortcut deliberately unbound. The terminal's *appearance* deliberately
   stays in `UserDefaults` below: font and scrollback are ordinary application preferences the system

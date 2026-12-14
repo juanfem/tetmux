@@ -3094,6 +3094,41 @@ final class SessionIntegrationTests: XCTestCase {
         await service.disconnectHost(hostId: "local")
     }
 
+    /// `bootstrap` runs once, however many windows start it at the same moment.
+    ///
+    /// Every window's `.task` calls it, and the windows AppKit restored after a reboot all appeared
+    /// before the first call reached its first `await`. The guard was `stateTask`, assigned only
+    /// after three of them, so each call ran the whole of it: each reloaded `workspace.json` into a
+    /// queue the windows had already taken entries from, and the chain opened the workspace again.
+    /// Here, not in `AppModelTests`, because `bootstrap` connects the local host and that needs this
+    /// class's private tmux server.
+    func testWindowsStartingTogetherBootstrapOnce() async throws {
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tetmux-integration-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        // A host the model does not know, so no snapshot can resolve an entry and spend it.
+        let entries = (1...3).map { WorkspaceWindow(hostId: "elsewhere", sessionName: "s\($0)") }
+        await WorkspaceStore(directory: scratch).save(Workspace(windows: entries))
+
+        let model = await AppModel(directory: scratch)
+        let open = await MainActor.run { () -> [WindowState] in
+            let open = [WindowState(), WindowState()]
+            for state in open { model.registerWindow(state) }
+            return open
+        }
+        async let first: Void = model.bootstrap()
+        async let second: Void = model.bootstrap()
+        _ = await (first, second)
+
+        let (restored, left) = await MainActor.run {
+            (open.map(\.pendingRestore), [model.consumeRestore(), model.consumeRestore()])
+        }
+        XCTAssertEqual(restored, Array(entries.prefix(2)), "the windows on screen take the first entries")
+        XCTAssertEqual(left, [entries[2], nil], "the file was read into the queue more than once")
+
+        await model.service.disconnectHost(hostId: "local")
+    }
+
     /// The moved tab keeps streaming where it landed.
     ///
     /// Everything above about the move is about the server: the window arrives and the placeholder

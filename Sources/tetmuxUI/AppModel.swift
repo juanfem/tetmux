@@ -165,6 +165,8 @@ public final class AppModel {
     }
 
     @ObservationIgnored private var networkMonitor: NetworkStateMonitor?
+    /// Set before `bootstrap`'s first suspension; see there.
+    @ObservationIgnored private var bootstrapStarted = false
     @ObservationIgnored private var stateTask: Task<Void, Never>?
     @ObservationIgnored private var roundTripTask: Task<Void, Never>?
     /// Prompts already acted on, by prompt id. A prompt stays published until it is answered, so
@@ -477,7 +479,14 @@ public final class AppModel {
     // MARK: - Lifecycle
 
     public func bootstrap() async {
-        guard stateTask == nil else { return }
+        // Every window's `.task` calls this, so it has to say "already running" before its first
+        // `await`. It used to test `stateTask`, which is assigned only after three of them: windows
+        // that appear together — AppKit restoring a whole workspace after a reboot — each passed the
+        // guard and each ran the whole of it. Every run reloaded `workspace.json` into a queue the
+        // windows were already draining, and added another state stream, network monitor and local
+        // connect.
+        guard !bootstrapStarted else { return }
+        bootstrapStarted = true
 
         // The event stream, in the app rather than only in `--diagnose`. Everything the service knows
         // about a channel goes to a logger nothing installs here, so a host that misbehaves in the UI
@@ -494,25 +503,12 @@ public final class AppModel {
         keymap = KeymapPolicy.applying(overrides: await settings.keymapOverrides())
         keyMonitor = KeyEventMonitor(model: self)
 
-        // Read before the hosts, so the first window — which is already on screen by the time this
-        // runs — can take its entry on the next snapshot rather than after the second one.
         // A `didSet` does not fire for a property's initial value, so the mirror is set once here.
         BellNotifier.shared.policy = notifications
 
-        let saved = await workspace.load()
-        restoreQueue = saved.windows
-        watchedWindows = Set(saved.watchedWindows)
-        recents = saved.recents
-        // The window that ran `bootstrap` appeared before the file had been read, so its `onAppear`
-        // found an empty queue and claimed nothing. Give it the first entry here and start the chain
-        // that opens the rest. If it somehow has not registered yet, this does nothing and its own
-        // `onAppear` takes the entry by the ordinary route — the chain starts either way.
-        if let state = openWindows.first, state.pendingRestore == nil, let first = restoreQueue.first {
-            restoreQueue.removeFirst()
-            state.beginRestore(first)
-            state.reconcile(with: hosts)
-            openNextRestoredWindow()
-        }
+        // Read before the hosts, so the first window — which is already on screen by the time this
+        // runs — can take its entry on the next snapshot rather than after the second one.
+        adoptWorkspace(await workspace.load())
 
         stateTask = Task { [weak self] in
             guard let self else { return }
@@ -627,6 +623,34 @@ public final class AppModel {
     /// Taken by each window as it appears, oldest first.
     public func consumeRestore() -> WorkspaceWindow? {
         restoreQueue.isEmpty ? nil : restoreQueue.removeFirst()
+    }
+
+    /// Takes the file `bootstrap` read: entries to the windows already on screen first, and new
+    /// windows only for the rest.
+    ///
+    /// Windows that appeared before the file was read found an empty queue and claimed nothing. This
+    /// used to give an entry to the first of them alone and open a window for every other entry,
+    /// which is right only when exactly one window is up by then. After a reboot AppKit had restored
+    /// every window of the last session before this ran: all but the first stayed on the
+    /// reconciler's default, the chain opened one more window per remaining entry beside them, and
+    /// the workspace nearly doubled — which the next reboot restored and saved in full. Any window up
+    /// now is one the workspace may fill, so the count after launch is the file's, whatever opened
+    /// first. AppKit's restoration is also off (`isRestorable`, in `RootView`), but state it saved
+    /// before that, or any other route to two windows at launch, still lands here.
+    func adoptWorkspace(_ saved: Workspace) {
+        restoreQueue = saved.windows
+        watchedWindows = Set(saved.watchedWindows)
+        recents = saved.recents
+        // No window registered yet: the first one's `onAppear` takes an entry and starts the chain
+        // by the ordinary route. Asking for a window now would leave a request nobody observes, which
+        // that window's own request then re-sets to the same value — and `onChange` never fires.
+        guard !openWindows.isEmpty else { return }
+        for state in openWindows where state.pendingRestore == nil {
+            guard !restoreQueue.isEmpty else { break }
+            state.beginRestore(restoreQueue.removeFirst())
+            state.reconcile(with: hosts)
+        }
+        openNextRestoredWindow()
     }
 
     /// Asks for one more window while the queue is not empty.
