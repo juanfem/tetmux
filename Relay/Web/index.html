@@ -173,6 +173,7 @@
     -webkit-overflow-scrolling: touch; }
   #keys { display: flex; gap: 6px; padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
     background: var(--bar); overflow-x: auto; flex: none; }
+  #app.keyboard #keys { padding-bottom: 6px; }
 
   /* Sheets: the host list and the actions on what is shown. Drawn inside #app so they follow the
      keyboard the same way the key bar does. */
@@ -961,28 +962,31 @@
   // bottom of a screen the page is in fact drawn to the edge of, and the key bar floated over a
   // strip of nothing. `100vh` is the one length that is right there, so a probe that tall says how
   // much is missing. Only standalone: in a Safari tab `100vh` includes the space under the toolbars.
-  // The shortfall is taken with the keyboard down (the tallest viewport seen at this width) and
-  // never more than the top inset, so a keyboard that is up is not mistaken for missing screen.
+  //
+  // Never more than the top inset is missing that way, so anything beyond it is the keyboard, and
+  // then the reported height is right as it stands: it ends above the keyboard and above the bar of
+  // arrows and a tick iOS puts on top of it. Adding the shortfall there too slid the key bar under
+  // that bar. The home indicator is behind the keyboard as well, so the key bar drops its inset.
   const standalone = navigator.standalone === true
     || (window.matchMedia && matchMedia('(display-mode: standalone)').matches);
   const probe = document.createElement('div');
   probe.style.cssText = 'position:fixed;top:0;left:0;width:0;height:100vh;box-sizing:border-box;'
     + 'padding-top:env(safe-area-inset-top);visibility:hidden;pointer-events:none';
   document.body.appendChild(probe);
-  let tallest = { width: 0, height: 0 };
-
-  function shortfall(vv) {
-    if (!standalone) return 0;
-    if (vv.width !== tallest.width) tallest = { width: vv.width, height: 0 };
-    tallest.height = Math.max(tallest.height, vv.height);
-    const inset = parseFloat(getComputedStyle(probe).paddingTop) || 0;
-    return Math.max(0, Math.min(probe.offsetHeight - tallest.height, inset));
-  }
 
   function layout() {
     const vv = window.visualViewport;
     const app = $('app');
-    app.style.height = `${vv ? vv.height + shortfall(vv) : window.innerHeight}px`;
+    let height = vv ? vv.height : window.innerHeight;
+    let keyboard = false;
+    if (vv && standalone) {
+      const inset = parseFloat(getComputedStyle(probe).paddingTop) || 0;
+      const missing = probe.offsetHeight - vv.height;
+      keyboard = missing > inset + 20;
+      if (!keyboard) height += Math.max(0, Math.min(missing, inset));
+    }
+    app.classList.toggle('keyboard', keyboard);
+    app.style.height = `${height}px`;
     app.style.transform = vv ? `translateY(${vv.offsetTop}px)` : '';
     askForSize();
   }
@@ -1035,18 +1039,18 @@
     return (term.modes && term.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[') + letter;
   }
 
-  // pointerdown + preventDefault keeps focus in the terminal, so tapping a key does not dismiss the
-  // iOS keyboard.
-  for (const button of document.querySelectorAll('#keys button')) {
-    button.addEventListener('pointerdown', (event) => {
-      event.preventDefault();
-      if (button.dataset.key === 'ctrl') { setCtrl(!ctrl); term.focus(); return; }
-      let data = button.dataset.text ?? keys[button.dataset.key]();
-      if (ctrl) { data = withCtrl(data); setCtrl(false); }
-      send({ t: 'in', d: data });
-      term.focus();
-    });
-  }
+  // A key acts on click, as a tab does: the row scrolls sideways, and acting on pointerdown sent the
+  // key a swipe happened to start on. Preventing mousedown's default leaves focus where it was, so a
+  // tap neither dismisses the iOS keyboard nor raises it; only Ctrl, which needs a letter, asks for it.
+  $('keys').addEventListener('mousedown', (event) => event.preventDefault());
+  $('keys').addEventListener('click', (event) => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    if (button.dataset.key === 'ctrl') { setCtrl(!ctrl); term.focus(); return; }
+    let data = button.dataset.text ?? keys[button.dataset.key]();
+    if (ctrl) { data = withCtrl(data); setCtrl(false); }
+    send({ t: 'in', d: data });
+  });
 
   // ---- selecting and pasting by touch --------------------------------------------------------------
 
